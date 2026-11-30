@@ -5,6 +5,8 @@
 
 use crate::child_env;
 #[cfg(target_os = "linux")]
+use crate::isolated_terminal::{IsolatedTerminal, IsolatedTerminalChild};
+#[cfg(target_os = "linux")]
 use crate::managed_children;
 use crate::process::{
     ProcessEnforcementMode, ResolvedProcessIdentity, ResolvedWorkspace,
@@ -14,9 +16,9 @@ use crate::sandbox;
 use miette::{IntoDiagnostic, Result};
 use nix::pty::{Winsize, openpty};
 use nix::unistd::setsid;
-use openshell_core::net::set_tcp_nodelay_best_effort;
 use openshell_core::policy::SandboxPolicy;
 use openshell_core::provider_credentials::ProviderCredentialState;
+use openshell_core::{ISOLATED_TERMINAL_SUBSYSTEM, net::set_tcp_nodelay_best_effort};
 use openshell_ocsf::{
     ActionId, ActivityId, DispositionId, SeverityId, SshActivityBuilder, StatusId, ocsf_emit,
 };
@@ -30,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::net::UnixListener;
 use tracing::warn;
 
@@ -132,7 +135,6 @@ pub async fn run_ssh_server(
             // accept connections. The parent task awaits this before spawning
             // the entrypoint process, ensuring exec requests won't race
             // against server startup.
-            let _ = ready_tx.send(Ok(()));
             v
         }
         Err(err) => {
@@ -141,8 +143,37 @@ pub async fn run_ssh_server(
         }
     };
 
+    // Privileged colocated supervisors can authenticate relay traffic through
+    // a second, root-only socket. Shared sidecar sockets use a different trust model.
+    let isolated_listener = if cfg!(target_os = "linux")
+        && enforcement_mode.uses_privileged_process_setup()
+        && !shared_socket
+        && !crate::unix_socket::is_abstract(&listen_path)
+        && nix::unistd::geteuid().is_root()
+    {
+        let path = crate::unix_socket::isolated_terminal_path(&listen_path);
+        match ssh_server_init(&path, &None, enforcement_mode, false) {
+            Ok((listener, _, _)) => Some(listener),
+            Err(err) => {
+                warn!(error = %err, "isolated terminal socket unavailable");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let _ = ready_tx.send(Ok(()));
+
     loop {
-        let (stream, _peer) = listener.accept().await.into_diagnostic()?;
+        let (stream, isolated) = tokio::select! {
+            accepted = listener.accept() => (accepted.into_diagnostic()?.0, false),
+            accepted = async {
+                match &isolated_listener {
+                    Some(listener) => listener.accept().await,
+                    None => std::future::pending().await,
+                }
+            } => (accepted.into_diagnostic()?.0, true),
+        };
         let config = config.clone();
         let policy = policy.clone();
         let workspace = workspace.clone();
@@ -154,6 +185,7 @@ pub async fn run_ssh_server(
         tokio::spawn(async move {
             if let Err(err) = handle_connection(
                 stream,
+                isolated,
                 config,
                 policy,
                 workspace,
@@ -182,7 +214,8 @@ pub async fn run_ssh_server(
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_connection(
-    stream: tokio::net::UnixStream,
+    mut stream: tokio::net::UnixStream,
+    isolated: bool,
     config: Arc<russh::server::Config>,
     policy: SandboxPolicy,
     workspace: ResolvedWorkspace,
@@ -208,7 +241,7 @@ async fn handle_connection(
             .build()
     );
 
-    let handler = SshHandler::new(
+    let mut handler = SshHandler::new(
         policy,
         workspace,
         netns_fd,
@@ -219,6 +252,26 @@ async fn handle_connection(
         resolved_identity,
         enforcement_mode,
     );
+    if isolated {
+        let read_startup = async {
+            let len = stream.read_u16().await? as usize;
+            if len > openshell_core::MAX_ISOLATED_TERMINAL_STARTUP_BYTES {
+                return Err(std::io::Error::other(
+                    "isolated terminal startup data is too large",
+                ));
+            }
+            let mut data = vec![0; len];
+            stream.read_exact(&mut data).await?;
+            Ok::<_, std::io::Error>(data)
+        };
+        handler.isolated_startup = Some(
+            tokio::time::timeout(Duration::from_secs(5), read_startup)
+                .await
+                .into_diagnostic()?
+                .into_diagnostic()?,
+        );
+        handler.isolated_connection = true;
+    }
     russh::server::run_stream(config, stream, handler)
         .await
         .map_err(|err| miette::miette!("ssh stream error: {err}"))?;
@@ -233,6 +286,9 @@ async fn handle_connection(
 /// sftp, etc.).
 #[derive(Default)]
 struct ChannelState {
+    started: bool,
+    #[cfg(target_os = "linux")]
+    isolated_child: Option<IsolatedTerminalChild>,
     input_sender: Option<mpsc::Sender<Vec<u8>>>,
     pty_master: Option<std::fs::File>,
     pty_request: Option<PtyRequest>,
@@ -248,6 +304,8 @@ struct SshHandler {
     user_environment: HashMap<String, String>,
     resolved_identity: ResolvedProcessIdentity,
     enforcement_mode: ProcessEnforcementMode,
+    isolated_connection: bool,
+    isolated_startup: Option<Vec<u8>>,
     channels: HashMap<ChannelId, ChannelState>,
 }
 
@@ -274,6 +332,8 @@ impl SshHandler {
             user_environment,
             resolved_identity,
             enforcement_mode,
+            isolated_connection: false,
+            isolated_startup: None,
             channels: HashMap::new(),
         }
     }
@@ -493,7 +553,25 @@ impl russh::server::Handler for SshHandler {
         name: &str,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if name == "sftp" {
+        if name == ISOLATED_TERMINAL_SUBSYSTEM {
+            #[cfg(target_os = "linux")]
+            match self.start_isolated_terminal(channel, session.handle()) {
+                Ok(()) => {
+                    session.channel_success(channel)?;
+                    return Ok(());
+                }
+                Err(err) => warn!(error = %err, "isolated terminal setup failed"),
+            }
+            session.channel_failure(channel)?;
+        } else if name == "sftp" {
+            if self
+                .channels
+                .get(&channel)
+                .is_none_or(|state| state.started || self.isolated_connection)
+            {
+                session.channel_failure(channel)?;
+                return Ok(());
+            }
             session.channel_success(channel)?;
             // sftp-server speaks the SFTP binary protocol over stdin/stdout,
             // which is exactly what spawn_pipe_exec wires up.  This enables
@@ -517,6 +595,7 @@ impl russh::server::Handler for SshHandler {
                 anyhow::anyhow!("subsystem_request on unknown channel {channel:?}")
             })?;
             state.input_sender = Some(input_sender);
+            state.started = true;
         } else {
             ocsf_emit!(
                 SshActivityBuilder::new(openshell_ocsf::ctx::ctx())
@@ -582,6 +661,48 @@ impl russh::server::Handler for SshHandler {
 }
 
 impl SshHandler {
+    #[cfg(target_os = "linux")]
+    fn start_isolated_terminal(
+        &mut self,
+        channel: ChannelId,
+        handle: Handle,
+    ) -> anyhow::Result<()> {
+        let state = self
+            .channels
+            .get_mut(&channel)
+            .filter(|state| !state.started)
+            .ok_or_else(|| anyhow::anyhow!("isolated terminal requires a fresh SSH channel"))?;
+        let pty = state
+            .pty_request
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("isolated terminal requires a PTY"))?;
+        let startup = self
+            .isolated_startup
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("isolated terminal requires a private relay"))?;
+        let terminal = IsolatedTerminal::create(self.enforcement_mode, &startup)?;
+        let pty_shell = spawn_pty_shell(
+            &self.policy,
+            &self.workspace,
+            PtyCommand::Isolated(terminal),
+            &pty,
+            handle,
+            channel,
+            self.netns_fd,
+            self.proxy_url.clone(),
+            self.ca_file_paths.clone(),
+            &HashMap::new(),
+            &HashMap::new(),
+            self.resolved_identity,
+            self.enforcement_mode,
+        )?;
+        state.pty_master = Some(pty_shell.master);
+        state.input_sender = Some(pty_shell.input_sender);
+        state.isolated_child = pty_shell.isolated_child;
+        state.started = true;
+        Ok(())
+    }
+
     fn start_shell(
         &mut self,
         channel: ChannelId,
@@ -592,14 +713,15 @@ impl SshHandler {
         let state = self
             .channels
             .get_mut(&channel)
-            .ok_or_else(|| anyhow::anyhow!("start_shell on unknown channel {channel:?}"))?;
+            .filter(|state| !state.started && !self.isolated_connection)
+            .ok_or_else(|| anyhow::anyhow!("channel {channel:?} cannot start a regular shell"))?;
         if let Some(pty) = state.pty_request.take() {
             // PTY was requested — allocate a real PTY (interactive shell or
             // exec that explicitly asked for a terminal).
-            let (pty_master, input_sender) = spawn_pty_shell(
+            let pty_shell = spawn_pty_shell(
                 &self.policy,
                 &self.workspace,
-                command,
+                PtyCommand::Legacy(command),
                 &pty,
                 handle,
                 channel,
@@ -611,8 +733,8 @@ impl SshHandler {
                 self.resolved_identity,
                 self.enforcement_mode,
             )?;
-            state.pty_master = Some(pty_master);
-            state.input_sender = Some(input_sender);
+            state.pty_master = Some(pty_shell.master);
+            state.input_sender = Some(pty_shell.input_sender);
         } else {
             // No PTY requested — use plain pipes so stdout/stderr are
             // separate and output has clean LF line endings.  This is the
@@ -633,6 +755,7 @@ impl SshHandler {
             )?;
             state.input_sender = Some(input_sender);
         }
+        state.started = true;
         Ok(())
     }
 }
@@ -793,11 +916,24 @@ fn apply_child_env(
     }
 }
 
+enum PtyCommand {
+    Legacy(Option<String>),
+    #[cfg(target_os = "linux")]
+    Isolated(IsolatedTerminal),
+}
+
+struct PtyShell {
+    master: std::fs::File,
+    input_sender: mpsc::Sender<Vec<u8>>,
+    #[cfg(target_os = "linux")]
+    isolated_child: Option<IsolatedTerminalChild>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_pty_shell(
     policy: &SandboxPolicy,
     workspace: &ResolvedWorkspace,
-    command: Option<String>,
+    launch: PtyCommand,
     pty: &PtyRequest,
     handle: Handle,
     channel: ChannelId,
@@ -808,7 +944,7 @@ fn spawn_pty_shell(
     user_environment: &HashMap<String, String>,
     resolved_identity: ResolvedProcessIdentity,
     enforcement_mode: ProcessEnforcementMode,
-) -> anyhow::Result<(std::fs::File, mpsc::Sender<Vec<u8>>)> {
+) -> anyhow::Result<PtyShell> {
     let winsize = Winsize {
         ws_row: to_u16(pty.row_height.max(1)),
         ws_col: to_u16(pty.col_width.max(1)),
@@ -826,28 +962,39 @@ fn spawn_pty_shell(
     let mut reader = master.try_clone()?;
     let mut writer = master.try_clone()?;
 
-    let mut cmd = command.map_or_else(
-        || {
-            let mut c = Command::new("/bin/bash");
-            c.arg("-i");
-            c
-        },
-        |command| {
-            let mut c = Command::new("/bin/bash");
-            c.arg("-lc").arg(command);
-            c
-        },
-    );
-
     let term = if pty.term.is_empty() {
         "xterm-256color"
     } else {
         pty.term.as_str()
     };
 
-    // Derive USER and HOME from the policy's run_as_user when available,
-    // falling back to "sandbox" / "/sandbox" for backward compatibility.
-    let (session_user, session_home) = session_user_and_home(policy, workspace.home());
+    let mut cmd = Command::new("/bin/bash");
+    let (child_policy, resolved_identity, session_user, session_home) = match &launch {
+        PtyCommand::Legacy(command) => {
+            if let Some(command) = command {
+                cmd.arg("-lc").arg(command);
+            } else {
+                cmd.arg("-i");
+            }
+            if let Some(dir) = workspace.root() {
+                cmd.current_dir(dir);
+            }
+            let (user, home) = session_user_and_home(policy, workspace.home());
+            (policy.clone(), resolved_identity, user, home)
+        }
+        #[cfg(target_os = "linux")]
+        PtyCommand::Isolated(terminal) => {
+            let (policy, identity) = terminal.process_policy(policy);
+            let user = identity.uid().expect("isolated terminal UID").to_string();
+            let home = terminal
+                .home()
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("invalid isolated terminal home path"))?;
+            cmd.args(["--noprofile", "--norc", "-i"]).current_dir(home);
+            (policy, identity, user, home.to_string())
+        }
+    };
+
     apply_child_env(
         &mut cmd,
         &session_home,
@@ -858,29 +1005,32 @@ fn spawn_pty_shell(
         provider_env,
         user_environment,
     );
-    cmd.stdin(stdin).stdout(stdout).stderr(stderr);
-
-    if let Some(dir) = workspace.root() {
-        cmd.current_dir(dir);
+    #[cfg(target_os = "linux")]
+    if let PtyCommand::Isolated(terminal) = &launch {
+        cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+        if let Some(path) = terminal.startup_file() {
+            cmd.env(openshell_core::ISOLATED_TERMINAL_STARTUP_FILE, path);
+        }
     }
+    cmd.stdin(stdin).stdout(stdout).stderr(stderr);
 
     // Probe Landlock availability from the parent process where tracing works.
     #[cfg(target_os = "linux")]
     if enforcement_mode.enforces_child_sandbox() {
-        sandbox::linux::log_sandbox_readiness(policy, workspace.root());
+        sandbox::linux::log_sandbox_readiness(&child_policy, workspace.root());
     }
 
     // Phase 1: Prepare Landlock ruleset before the child applies it.
     #[cfg(target_os = "linux")]
     let prepared_sandbox =
-        crate::process::prepare_child_sandbox(policy, workspace.root(), enforcement_mode)
+        crate::process::prepare_child_sandbox(&child_policy, workspace.root(), enforcement_mode)
             .map_err(|err| anyhow::anyhow!("Failed to prepare sandbox: {err}"))?;
 
     #[cfg(unix)]
     {
         unsafe_pty::install_pre_exec(
             &mut cmd,
-            policy.clone(),
+            child_policy,
             workspace.owned_root(),
             slave_fd,
             netns_fd,
@@ -892,6 +1042,12 @@ fn spawn_pty_shell(
     }
 
     let mut child = cmd.spawn()?;
+    #[cfg(target_os = "linux")]
+    let isolated_child = if matches!(&launch, PtyCommand::Isolated(_)) {
+        Some(IsolatedTerminalChild::track(&mut child)?)
+    } else {
+        None
+    };
     #[cfg(target_os = "linux")]
     let child_pid = child.id();
     #[cfg(target_os = "linux")]
@@ -940,6 +1096,7 @@ fn spawn_pty_shell(
     let runtime_exit = runtime;
     std::thread::spawn(move || {
         let status = child.wait().ok();
+        drop(launch);
         #[cfg(target_os = "linux")]
         managed_children::unregister(child_pid);
         let code = status.and_then(|s| s.code()).unwrap_or(1).unsigned_abs();
@@ -958,7 +1115,12 @@ fn spawn_pty_shell(
         }));
     });
 
-    Ok((master_file, sender))
+    Ok(PtyShell {
+        master: master_file,
+        input_sender: sender,
+        #[cfg(target_os = "linux")]
+        isolated_child,
+    })
 }
 
 /// Spawn a command using plain pipes (no PTY).
@@ -2098,6 +2260,24 @@ mod tests {
         );
 
         client
+    }
+
+    #[tokio::test]
+    async fn isolated_terminal_rejects_a_supervisor_without_privileged_setup() {
+        let client = authenticated_test_client().await;
+        let mut channel = client.channel_open_session().await.unwrap();
+        channel
+            .request_pty(false, "xterm-256color", 80, 24, 0, 0, &[])
+            .await
+            .unwrap();
+        channel
+            .request_subsystem(true, ISOLATED_TERMINAL_SUBSYSTEM)
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), channel.wait())
+            .await
+            .unwrap();
+        assert!(matches!(reply, Some(russh::ChannelMsg::Failure)));
     }
 
     #[tokio::test]
