@@ -113,6 +113,7 @@ fn relay_target_endpoint(open: &RelayOpen) -> Option<Endpoint> {
 fn relay_target_kind(open: &RelayOpen) -> &'static str {
     match open.target.as_ref() {
         Some(relay_open::Target::Tcp(_)) => "tcp relay",
+        Some(relay_open::Target::IsolatedTerminal(_)) => "isolated terminal relay",
         Some(relay_open::Target::Ssh(_)) | None => "ssh relay",
     }
 }
@@ -126,7 +127,7 @@ fn relay_target_message(
         Some(relay_open::Target::Tcp(target)) => {
             format!("{}:{}", target.host.trim(), target.port)
         }
-        Some(relay_open::Target::Ssh(_)) | None => {
+        Some(relay_open::Target::Ssh(_) | relay_open::Target::IsolatedTerminal(_)) | None => {
             format!("unix:{}", ssh_socket_path.display())
         }
     };
@@ -694,6 +695,27 @@ async fn open_target(
 ) -> Result<Box<dyn TargetStream>, Box<dyn std::error::Error + Send + Sync>> {
     match relay_open.target.as_ref() {
         Some(relay_open::Target::Tcp(target)) => open_tcp_target(target, netns_fd).await,
+        Some(relay_open::Target::IsolatedTerminal(target)) => {
+            if !cfg!(target_os = "linux")
+                || expected_ssh_peer_pid.is_some()
+                || crate::unix_socket::is_abstract(ssh_socket_path)
+            {
+                return Err("isolated terminal requires a private colocated supervisor".into());
+            }
+            if target.startup_data.len() > openshell_core::MAX_ISOLATED_TERMINAL_STARTUP_BYTES {
+                return Err("isolated terminal startup data is too large".into());
+            }
+            let path = crate::unix_socket::isolated_terminal_path(ssh_socket_path);
+            let mut stream = tokio::net::UnixStream::connect(path).await?;
+            if stream.peer_cred()?.uid() != 0 {
+                return Err("isolated terminal socket peer must be root".into());
+            }
+            stream
+                .write_u16(u16::try_from(target.startup_data.len())?)
+                .await?;
+            stream.write_all(&target.startup_data).await?;
+            Ok(Box::new(stream))
+        }
         Some(relay_open::Target::Ssh(_)) | None => {
             let runtime_path = crate::unix_socket::runtime_path(ssh_socket_path);
             let stream = tokio::net::UnixStream::connect(runtime_path.as_ref()).await?;
