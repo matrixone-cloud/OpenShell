@@ -146,6 +146,7 @@ mod traced_driver {
 }
 
 const STOP_EPOCH_ANNOTATION: &str = "openshell.io/stop-epoch";
+const UNRESTRICTED_ON_START_ANNOTATION: &str = "openshell.io/managed-runner-unrestricted-on-start";
 const PREPARED_STOP_EPOCH_ANNOTATION: &str = "openshell.io/prepared-stop-epoch";
 const MANAGED_STOP_ANNOTATION: &str = "openshell.io/managed-runner-stop";
 
@@ -161,6 +162,26 @@ pub fn is_moi_managed_runner(sandbox: &Sandbox) -> bool {
                 .get("moi.sandbox/pool")
                 .is_none_or(|value| value != "true")
     })
+}
+
+fn managed_unrestricted_network_pending(sandbox: &Sandbox) -> bool {
+    sandbox.metadata.as_ref().is_some_and(|metadata| {
+        metadata
+            .annotations
+            .contains_key(UNRESTRICTED_ON_START_ANNOTATION)
+    }) && sandbox
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.template.as_ref())
+        .and_then(|template| template.driver_config.as_ref())
+        .and_then(|driver_config| driver_config.fields.get("kubernetes"))
+        .and_then(|value| match value.kind.as_ref() {
+            Some(prost_types::value::Kind::StructValue(config)) => {
+                config.fields.get("unrestricted_network")
+            }
+            _ => None,
+        })
+        .is_some_and(|value| value.kind == Some(prost_types::value::Kind::BoolValue(true)))
 }
 
 fn prepared_stop_epoch(sandbox: &Sandbox) -> Option<u64> {
@@ -1263,6 +1284,113 @@ impl ComputeRuntime {
         }
     }
 
+    pub(crate) async fn enable_managed_sandbox_unrestricted_network(
+        &self,
+        workspace: &str,
+        name: &str,
+        expected_stop_epoch: u64,
+    ) -> Result<Sandbox, Status> {
+        if self.driver_kind() != Some(ComputeDriverKind::Kubernetes) {
+            return Err(Status::unimplemented(
+                "managed runner network mode requires Kubernetes",
+            ));
+        }
+        let candidate = self
+            .store
+            .get_message_by_name::<Sandbox>(workspace, name)
+            .await
+            .map_err(|_| Status::internal("could not load sandbox"))?
+            .ok_or_else(|| Status::not_found("sandbox not found"))?;
+        let id = candidate.object_id().to_string();
+        let guard = self.lifecycle_gates.lock_for(&id).await;
+        let current = self
+            .store
+            .get_message::<Sandbox>(&id)
+            .await
+            .map_err(|_| Status::internal("could not load sandbox"))?
+            .ok_or_else(|| Status::not_found("sandbox not found"))?;
+        if current.object_name() != name || current.object_workspace() != workspace {
+            return Err(Status::aborted("sandbox identity changed"));
+        }
+        if !is_moi_managed_runner(&current)
+            || current.phase() != SandboxPhase::Stopped as i32
+            || sandbox_stop_epoch(&current) != expected_stop_epoch
+        {
+            return Err(Status::failed_precondition(
+                "sandbox must be stopped at the requested stop epoch",
+            ));
+        }
+        if current.object_labels().is_some_and(|labels| {
+            labels
+                .get("moi.sandbox/network-mode")
+                .is_some_and(|mode| mode == "unrestricted")
+        }) {
+            return Ok(current);
+        }
+        let mut desired = current.clone();
+        let spec = desired
+            .spec
+            .as_mut()
+            .ok_or_else(|| Status::failed_precondition("sandbox has no spec"))?;
+        let template = spec
+            .template
+            .as_mut()
+            .ok_or_else(|| Status::failed_precondition("sandbox has no template"))?;
+        let config = template
+            .driver_config
+            .as_mut()
+            .and_then(|outer| outer.fields.get_mut("kubernetes"))
+            .and_then(|value| match value.kind.as_mut() {
+                Some(prost_types::value::Kind::StructValue(config)) => Some(config),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                Status::failed_precondition("sandbox has no Kubernetes configuration")
+            })?;
+        config.fields.insert(
+            "unrestricted_network".into(),
+            prost_types::Value {
+                kind: Some(prost_types::value::Kind::BoolValue(true)),
+            },
+        );
+        for key in ["HTTP_PROXY", "http_proxy"] {
+            spec.environment.remove(key);
+        }
+
+        // Validate the deployment's existing network admission using the same
+        // compute driver as creation before persisting a start-time change.
+        self.validate_sandbox_create(&desired).await?;
+        let _global_guard = self.lock_global_for_lifecycle(&guard).await;
+        let updated = self
+            .store
+            .update_message_cas::<Sandbox, _>(&id, sandbox_resource_version(&current), |sandbox| {
+                sandbox.spec.clone_from(&desired.spec);
+                if let Some(metadata) = sandbox.metadata.as_mut() {
+                    metadata
+                        .labels
+                        .insert("moi.sandbox/network-mode".into(), "unrestricted".into());
+                    metadata
+                        .annotations
+                        .insert(UNRESTRICTED_ON_START_ANNOTATION.into(), "true".into());
+                    metadata.annotations.remove(PREPARED_STOP_EPOCH_ANNOTATION);
+                    metadata.annotations.insert(
+                        MANAGED_STOP_ANNOTATION.into(),
+                        expected_stop_epoch.to_string(),
+                    );
+                }
+            })
+            .await
+            .map_err(|error| {
+                crate::grpc::persistence_error_to_status(
+                    error,
+                    "configure managed sandbox network mode",
+                )
+            })?;
+        self.sandbox_index.update_from_sandbox(&updated);
+        self.sandbox_watch_bus.notify(&id);
+        Ok(updated)
+    }
+
     pub(crate) async fn prepare_sandbox_start(
         &self,
         workspace: &str,
@@ -1300,7 +1428,9 @@ impl ComputeRuntime {
                 "sandbox stop operation changed",
             ));
         }
-        self.driver
+        let prepare_unrestricted_network = managed_unrestricted_network_pending(&current);
+        let prepared = self
+            .driver
             .call(
                 "driver.prepare_sandbox_start",
                 Some(&sandbox_id),
@@ -1309,11 +1439,18 @@ impl ComputeRuntime {
                         sandbox_id: sandbox_id.clone(),
                         credential_generation,
                         edge_token: edge_token.clone(),
+                        prepare_unrestricted_network,
                     };
                     async move { driver.prepare_sandbox_start(Request::new(request)).await }
                 },
             )
-            .await?;
+            .await?
+            .into_inner();
+        if prepare_unrestricted_network && !prepared.unrestricted_network_prepared {
+            return Err(Status::unimplemented(
+                "compute driver cannot prepare managed network mode",
+            ));
+        }
         let _global_guard = self.lock_global_for_lifecycle(&lifecycle_guard).await;
         let latest = self
             .store
@@ -1339,6 +1476,11 @@ impl ComputeRuntime {
                                 PREPARED_STOP_EPOCH_ANNOTATION.to_string(),
                                 expected_stop_epoch.to_string(),
                             );
+                            if prepare_unrestricted_network {
+                                metadata
+                                    .annotations
+                                    .remove(UNRESTRICTED_ON_START_ANNOTATION);
+                            }
                         }
                     },
                 )
@@ -1390,6 +1532,11 @@ impl ComputeRuntime {
         if expected_stop_epoch.is_some_and(|epoch| epoch != sandbox_stop_epoch(&current)) {
             return Err(Status::failed_precondition(
                 "sandbox stop operation changed",
+            ));
+        }
+        if phase == SandboxPhase::Stopped && managed_unrestricted_network_pending(&current) {
+            return Err(Status::failed_precondition(
+                "managed runner network mode must be prepared before start",
             ));
         }
         if let Some(epoch) = expected_stop_epoch {
@@ -4710,7 +4857,7 @@ mod tests {
             Status,
         > {
             Ok(tonic::Response::new(
-                openshell_core::proto::compute::v1::PrepareSandboxStartResponse {},
+                openshell_core::proto::compute::v1::PrepareSandboxStartResponse::default(),
             ))
         }
 
@@ -5835,6 +5982,77 @@ mod tests {
             .unwrap();
         assert_eq!(starting.phase(), SandboxPhase::Starting as i32);
         assert_eq!(driver.start_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn configured_unrestricted_runner_requires_driver_network_acknowledgement() {
+        let driver = ControlledDriver::new();
+        let mut runtime = test_runtime(driver.clone()).await;
+        runtime.driver_info.name = "kubernetes".to_string();
+        let mut sandbox = sandbox_record("sb-managed", "managed", SandboxPhase::Stopped);
+        let metadata = sandbox.metadata.as_mut().unwrap();
+        metadata
+            .labels
+            .insert("moi.sandbox/workspace-id".into(), "test".into());
+        metadata
+            .labels
+            .insert("moi.sandbox/network-mode".into(), "limited".into());
+        metadata
+            .annotations
+            .insert(STOP_EPOCH_ANNOTATION.into(), "7".into());
+        sandbox.spec = Some(SandboxSpec {
+            template: Some(SandboxTemplate {
+                driver_config: Some(prost_types::Struct {
+                    fields: [(
+                        "kubernetes".into(),
+                        prost_types::Value {
+                            kind: Some(prost_types::value::Kind::StructValue(
+                                prost_types::Struct::default(),
+                            )),
+                        },
+                    )]
+                    .into(),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        runtime.store.put_message(&sandbox).await.unwrap();
+        assert_eq!(
+            runtime
+                .enable_managed_sandbox_unrestricted_network("default", "managed", 6)
+                .await
+                .unwrap_err()
+                .code(),
+            Code::FailedPrecondition,
+        );
+        let updated = runtime
+            .enable_managed_sandbox_unrestricted_network("default", "managed", 7)
+            .await
+            .unwrap();
+        assert_eq!(updated.object_id(), sandbox.object_id());
+        assert_eq!(updated.phase(), SandboxPhase::Stopped as i32);
+        assert_eq!(
+            updated.object_labels().unwrap()["moi.sandbox/network-mode"],
+            "unrestricted"
+        );
+        assert_eq!(
+            runtime
+                .prepare_sandbox_start("default", "managed", 7, 1, "fixture".into())
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Unimplemented,
+        );
+        assert_eq!(
+            runtime
+                .start_sandbox_with_epoch("default", "managed", Some(7))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::FailedPrecondition,
+        );
+        assert_eq!(driver.start_calls(), 0);
     }
 
     #[tokio::test]

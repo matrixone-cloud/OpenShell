@@ -370,7 +370,14 @@ fn project_managed_runner_lifecycle(mut sandbox: Sandbox, enabled: bool) -> Sand
         metadata
             .annotations
             .remove(MANAGED_RUNNER_LIFECYCLE_ANNOTATION);
+        metadata
+            .annotations
+            .remove("openshell.io/managed-runner-network-mode");
         if enabled {
+            metadata.annotations.insert(
+                "openshell.io/managed-runner-network-mode".into(),
+                "v1".into(),
+            );
             metadata.annotations.insert(
                 MANAGED_RUNNER_LIFECYCLE_ANNOTATION.to_string(),
                 "v1".to_string(),
@@ -966,6 +973,43 @@ pub(super) async fn handle_prepare_sandbox_start(
     Ok(Response::new(
         openshell_core::proto::PrepareSandboxStartResponse {},
     ))
+}
+
+pub(super) async fn handle_enable_managed_sandbox_unrestricted_network(
+    state: &Arc<ServerState>,
+    request: Request<openshell_core::proto::EnableManagedSandboxUnrestrictedNetworkRequest>,
+) -> Result<Response<SandboxResponse>, Status> {
+    let principal = super::extract_principal(&request)?;
+    if !managed_runner_lifecycle_enabled(state) {
+        return Err(Status::unimplemented(
+            "managed runner lifecycle is unavailable",
+        ));
+    }
+    let req = request.into_inner();
+    let epoch = req
+        .expected_stop_epoch
+        .ok_or_else(|| Status::invalid_argument("stop epoch is required"))?;
+    if req.name.is_empty() {
+        return Err(Status::invalid_argument("sandbox name is required"));
+    }
+    let authz = authorize_workspace(
+        &state.store,
+        &state.admin_role,
+        &principal,
+        &req.workspace,
+        MinWorkspaceRole::Admin,
+    )
+    .await?;
+    let workspace = super::workspace::resolve_workspace(state.store.as_ref(), &authz.workspace)
+        .await?
+        .name;
+    let sandbox = state
+        .compute
+        .enable_managed_sandbox_unrestricted_network(&workspace, &req.name, epoch)
+        .await?;
+    Ok(Response::new(SandboxResponse {
+        sandbox: Some(project_managed_runner_lifecycle(sandbox, true)),
+    }))
 }
 
 async fn sandbox_by_name(

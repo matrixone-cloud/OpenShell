@@ -352,6 +352,13 @@ impl OpenShell for OpenShellService {
         sandbox::handle_prepare_sandbox_start(&self.state, request).await
     }
 
+    async fn enable_managed_sandbox_unrestricted_network(
+        &self,
+        request: Request<openshell_core::proto::EnableManagedSandboxUnrestrictedNetworkRequest>,
+    ) -> Result<Response<SandboxResponse>, Status> {
+        sandbox::handle_enable_managed_sandbox_unrestricted_network(&self.state, request).await
+    }
+
     // --- Exec ---
 
     type ExecSandboxStream = ReceiverStream<Result<ExecSandboxEvent, Status>>;

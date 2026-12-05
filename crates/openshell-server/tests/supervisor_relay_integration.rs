@@ -23,7 +23,8 @@ use hyper_util::{
     server::conn::auto::Builder,
 };
 use openshell_core::proto::{
-    GatewayMessage, RelayFrame, RelayInit, SupervisorMessage, TcpForwardFrame,
+    EnableManagedSandboxUnrestrictedNetworkRequest, GatewayMessage, RelayFrame, RelayInit,
+    SupervisorMessage, TcpForwardFrame,
     open_shell_client::OpenShellClient,
     open_shell_server::{OpenShell, OpenShellServer},
 };
@@ -48,6 +49,13 @@ struct RelayGateway {
 
 #[tonic::async_trait]
 impl OpenShell for RelayGateway {
+    async fn enable_managed_sandbox_unrestricted_network(
+        &self,
+        _request: tonic::Request<EnableManagedSandboxUnrestrictedNetworkRequest>,
+    ) -> Result<Response<openshell_core::proto::SandboxResponse>, Status> {
+        Err(Status::unimplemented("not implemented"))
+    }
+
     async fn set_managed_sandbox_running(
         &self,
         _request: tonic::Request<openshell_core::proto::SetManagedSandboxRunningRequest>,
