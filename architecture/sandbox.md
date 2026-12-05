@@ -6,8 +6,10 @@ sandbox supervisor.
 
 Managed Kubernetes runner network changes are stored on the stopped sandbox.
 The compute driver applies the new mode while preparing the next start, using
-the existing Sandbox resource and persistent workspace. The gateway requires
-the driver to acknowledge the change before it starts the workload.
+the existing Sandbox resource and persistent workspace. It refreshes the
+supervisor from the driver's configured image so older templates can use the
+new network flag. The gateway requires the driver to acknowledge the change
+before it starts the workload.
 
 ## Runtime Model
 

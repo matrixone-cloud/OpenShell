@@ -1646,7 +1646,7 @@ impl KubernetesComputeDriver {
                     "spec": { "podTemplate": { "spec": {} } },
                 })
             });
-            prepare_unrestricted_network_patch(&object, pending)?;
+            prepare_unrestricted_network_patch(&object, pending, &self.config)?;
         }
         let secrets: Api<Secret> = Api::namespaced(self.client.clone(), namespace);
         let owner = k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference {
@@ -4562,13 +4562,14 @@ fn startup_credential_generation(metadata: &ObjectMeta) -> Result<u64, Kubernete
 fn prepare_unrestricted_network_patch(
     sandbox: &DynamicObject,
     patch: &mut serde_json::Value,
+    config: &KubernetesComputeConfig,
 ) -> Result<(), KubernetesDriverError> {
     let invalid = || {
         KubernetesDriverError::Precondition(
             "unsupported managed runner network template".to_string(),
         )
     };
-    if sandbox.metadata.resource_version.is_none() {
+    if sandbox.metadata.resource_version.is_none() || config.supervisor_image.is_empty() {
         return Err(invalid());
     }
     let pod = &sandbox.data["spec"]["podTemplate"]["spec"];
@@ -4579,6 +4580,7 @@ fn prepare_unrestricted_network_patch(
         }
     }
     let mut found_agent = false;
+    let mut found_supervisor_source = false;
     for group in ["containers", "initContainers"] {
         if let Some(containers) = target[group].as_array_mut() {
             for container in containers {
@@ -4587,6 +4589,7 @@ fn prepare_unrestricted_network_patch(
                     name,
                     Some(
                         "agent"
+                            | SUPERVISOR_INIT_CONTAINER_NAME
                             | SUPERVISOR_NETWORK_SIDECAR_NAME
                             | SUPERVISOR_NETWORK_INIT_CONTAINER_NAME
                     )
@@ -4594,6 +4597,7 @@ fn prepare_unrestricted_network_patch(
                     continue;
                 }
                 let is_agent = name == Some("agent");
+                let installs_supervisor = name == Some(SUPERVISOR_INIT_CONTAINER_NAME);
                 let command = container["command"].as_array_mut().ok_or_else(invalid)?;
                 if !command
                     .first()
@@ -4602,29 +4606,45 @@ fn prepare_unrestricted_network_patch(
                 {
                     return Err(invalid());
                 }
-                let mut skip_proxy_value = false;
-                command.retain(|arg| {
-                    if std::mem::take(&mut skip_proxy_value) {
-                        return false;
-                    }
-                    match arg.as_str() {
-                        Some(
-                            "--upstream-proxy"
-                            | "--upstream-no-proxy"
-                            | "--upstream-proxy-auth-file",
-                        ) => {
-                            skip_proxy_value = true;
-                            false
+                if !installs_supervisor {
+                    let mut skip_proxy_value = false;
+                    command.retain(|arg| {
+                        if std::mem::take(&mut skip_proxy_value) {
+                            return false;
                         }
-                        Some(
-                            "--upstream-proxy-auth-allow-insecure"
-                            | "--proxy-connect-by-hostname"
-                            | "--unrestricted-network",
-                        ) => false,
-                        _ => true,
+                        match arg.as_str() {
+                            Some(
+                                "--upstream-proxy"
+                                | "--upstream-no-proxy"
+                                | "--upstream-proxy-auth-file",
+                            ) => {
+                                skip_proxy_value = true;
+                                false
+                            }
+                            Some(
+                                "--upstream-proxy-auth-allow-insecure"
+                                | "--proxy-connect-by-hostname"
+                                | "--unrestricted-network",
+                            ) => false,
+                            _ => true,
+                        }
+                    });
+                    command.push(serde_json::json!("--unrestricted-network"));
+                }
+                if !is_agent {
+                    // A stopped runner may still reference a supervisor predating
+                    // this flag. Refresh its trusted binaries with the current
+                    // driver images and keep the user workload container intact.
+                    container["image"] = serde_json::json!(config.supervisor_image);
+                    if !config.supervisor_image_pull_policy.is_empty() {
+                        container["imagePullPolicy"] =
+                            serde_json::json!(config.supervisor_image_pull_policy);
                     }
-                });
-                command.push(serde_json::json!("--unrestricted-network"));
+                }
+                if installs_supervisor {
+                    found_supervisor_source = true;
+                    continue;
+                }
                 if let Some(mounts) = container
                     .get_mut("volumeMounts")
                     .and_then(serde_json::Value::as_array_mut)
@@ -4666,6 +4686,29 @@ fn prepare_unrestricted_network_patch(
         .and_then(serde_json::Value::as_array_mut)
     {
         volumes.retain(|volume| volume["name"] != UPSTREAM_PROXY_AUTH_VOLUME_NAME);
+        if let Some(image) = volumes.iter_mut().find_map(|volume| {
+            if volume["name"] == SUPERVISOR_VOLUME_NAME {
+                volume.get_mut("image")
+            } else {
+                None
+            }
+        }) {
+            let image = image.as_object_mut().ok_or_else(invalid)?;
+            image.insert(
+                "reference".into(),
+                serde_json::json!(config.supervisor_image),
+            );
+            if !config.supervisor_image_pull_policy.is_empty() {
+                image.insert(
+                    "pullPolicy".into(),
+                    serde_json::json!(config.supervisor_image_pull_policy),
+                );
+            }
+            found_supervisor_source = true;
+        }
+    }
+    if !found_supervisor_source {
+        return Err(invalid());
     }
     Ok(())
 }
@@ -5461,6 +5504,8 @@ mod tests {
         let params = SandboxPodParams {
             allow_unrestricted_network: true,
             topology: SupervisorTopology::Sidecar,
+            supervisor_image: "supervisor:before-unrestricted-network",
+            supervisor_sideload_method: SupervisorSideloadMethod::InitContainer,
             https_proxy: Some("http://proxy.example"),
             ..SandboxPodParams::default()
         };
@@ -5476,7 +5521,12 @@ mod tests {
             "metadata": {"resourceVersion": "existing-version"},
             "spec": {"podTemplate": {"spec": {}}},
         });
-        prepare_unrestricted_network_patch(&sandbox, &mut patch).unwrap();
+        let config = KubernetesComputeConfig {
+            supervisor_image: "supervisor:current".to_string(),
+            supervisor_image_pull_policy: "Always".to_string(),
+            ..KubernetesComputeConfig::default()
+        };
+        prepare_unrestricted_network_patch(&sandbox, &mut patch, &config).unwrap();
         let desired = &patch["spec"]["podTemplate"]["spec"];
         let original = &sandbox.data["spec"]["podTemplate"]["spec"];
         for name in [
@@ -5492,13 +5542,67 @@ mod tests {
             let args = candidate["command"].as_array().unwrap();
             assert!(args.contains(&serde_json::json!("--unrestricted-network")));
             assert!(!args.contains(&serde_json::json!("--upstream-proxy")));
+            if name != "agent" {
+                assert_eq!(candidate["image"], config.supervisor_image);
+                assert_eq!(
+                    candidate["imagePullPolicy"],
+                    config.supervisor_image_pull_policy
+                );
+            }
         }
         let agent_mounts = |spec: &serde_json::Value| spec["containers"][0]["volumeMounts"].clone();
         assert_eq!(agent_mounts(original), agent_mounts(desired));
+        assert_eq!(
+            original["containers"][0]["image"],
+            desired["containers"][0]["image"]
+        );
+        let installer = desired["initContainers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|container| container["name"] == SUPERVISOR_INIT_CONTAINER_NAME)
+            .unwrap();
+        assert_eq!(installer["image"], config.supervisor_image);
+        assert_eq!(installer["command"][1], "copy-self");
         assert!(patch["spec"].get("volumeClaimTemplates").is_none());
         let first = patch.clone();
-        prepare_unrestricted_network_patch(&sandbox, &mut patch).unwrap();
+        prepare_unrestricted_network_patch(&sandbox, &mut patch, &config).unwrap();
         assert_eq!(first, patch);
+    }
+
+    #[test]
+    fn preparing_unrestricted_network_refreshes_the_supervisor_image_volume() {
+        let params = SandboxPodParams {
+            allow_unrestricted_network: true,
+            supervisor_image: "supervisor:before-unrestricted-network",
+            supervisor_sideload_method: SupervisorSideloadMethod::ImageVolume,
+            ..SandboxPodParams::default()
+        };
+        let rendered = sandbox_to_k8s_spec(Some(&direct_network_spec(false)), &params).unwrap();
+        let sandbox: DynamicObject = serde_json::from_value(serde_json::json!({
+            "apiVersion": "agents.x-k8s.io/v1beta1",
+            "kind": "Sandbox",
+            "metadata": {"resourceVersion": "existing-version"},
+            "spec": rendered["spec"],
+        }))
+        .unwrap();
+        let mut patch = serde_json::json!({
+            "metadata": {"resourceVersion": "existing-version"},
+            "spec": {"podTemplate": {"spec": {}}},
+        });
+        let config = KubernetesComputeConfig {
+            supervisor_image: "supervisor:current".to_string(),
+            supervisor_image_pull_policy: "Always".to_string(),
+            ..KubernetesComputeConfig::default()
+        };
+        prepare_unrestricted_network_patch(&sandbox, &mut patch, &config).unwrap();
+        let volumes = patch["spec"]["podTemplate"]["spec"]["volumes"]
+            .as_array()
+            .unwrap();
+        assert!(volumes.contains(&supervisor_image_volume(
+            &config.supervisor_image,
+            &config.supervisor_image_pull_policy
+        )));
     }
 
     #[test]
