@@ -100,6 +100,13 @@ fn workspace_proto(name: &str, phase: proto::datamodel::v1::WorkspacePhase) -> p
 
 #[tonic::async_trait]
 impl OpenShell for TestOpenShell {
+    async fn enable_managed_sandbox_unrestricted_network(
+        &self,
+        _request: tonic::Request<proto::EnableManagedSandboxUnrestrictedNetworkRequest>,
+    ) -> Result<Response<proto::SandboxResponse>, Status> {
+        Err(Status::unimplemented("not implemented"))
+    }
+
     async fn set_managed_sandbox_running(
         &self,
         _request: tonic::Request<proto::SetManagedSandboxRunningRequest>,

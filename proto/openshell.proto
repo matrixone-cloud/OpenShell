@@ -144,6 +144,15 @@ service OpenShell {
     };
   }
 
+  // Configure unrestricted networking for the next start of a stopped managed runner.
+  rpc EnableManagedSandboxUnrestrictedNetwork(EnableManagedSandboxUnrestrictedNetworkRequest) returns (SandboxResponse) {
+    option (openshell.options.v1.authorization) = {
+      auth_mode: "bearer"
+      scope: "sandbox:write"
+      workspace_role: "admin"
+    };
+  }
+
   // Create a short-lived SSH session for a sandbox.
   rpc CreateSshSession(CreateSshSessionRequest) returns (CreateSshSessionResponse) {
     option (openshell.options.v1.authorization) = {
@@ -1060,6 +1069,12 @@ message PrepareSandboxStartRequest {
 }
 
 message PrepareSandboxStartResponse {}
+
+message EnableManagedSandboxUnrestrictedNetworkRequest {
+  string name = 1;
+  string workspace = 2;
+  optional uint64 expected_stop_epoch = 3;
+}
 
 // Sandbox response.
 message SandboxResponse {

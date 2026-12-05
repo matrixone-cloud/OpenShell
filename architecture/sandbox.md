@@ -4,6 +4,11 @@ A sandbox is the runtime boundary where agent code executes. It is created by a
 compute runtime and managed inside the workload by `openshell-sandbox`, the
 sandbox supervisor.
 
+Managed Kubernetes runner network changes are stored on the stopped sandbox.
+The compute driver applies the new mode while preparing the next start, using
+the existing Sandbox resource and persistent workspace. The gateway requires
+the driver to acknowledge the change before it starts the workload.
+
 ## Runtime Model
 
 Each sandbox workload has two trust levels:

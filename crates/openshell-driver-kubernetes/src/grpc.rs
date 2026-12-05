@@ -150,11 +150,18 @@ impl ComputeDriver for ComputeDriverService {
     {
         let req = request.into_inner();
         self.driver
-            .prepare_sandbox_start(&req.sandbox_id, req.credential_generation, req.edge_token)
+            .prepare_sandbox_start(
+                &req.sandbox_id,
+                req.credential_generation,
+                req.edge_token,
+                req.prepare_unrestricted_network,
+            )
             .await
             .map_err(|error| Status::from(openshell_core::ComputeDriverError::from(error)))?;
         Ok(Response::new(
-            openshell_core::proto::compute::v1::PrepareSandboxStartResponse {},
+            openshell_core::proto::compute::v1::PrepareSandboxStartResponse {
+                unrestricted_network_prepared: req.prepare_unrestricted_network,
+            },
         ))
     }
 

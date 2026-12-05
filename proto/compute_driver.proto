@@ -313,9 +313,12 @@ message PrepareSandboxStartRequest {
   string sandbox_id = 1;
   uint64 credential_generation = 2;
   string edge_token = 3 [(openshell.options.v1.secret) = true];
+  bool prepare_unrestricted_network = 4;
 }
 
-message PrepareSandboxStartResponse {}
+message PrepareSandboxStartResponse {
+  bool unrestricted_network_prepared = 1;
+}
 
 message DeleteSandboxRequest {
   // Stable sandbox ID stored by the gateway.

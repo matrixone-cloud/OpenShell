@@ -458,6 +458,11 @@ data remain associated with the sandbox.
 Stop and start are idempotent. Delete a stopped sandbox normally when you
 no longer need its retained state.
 
+On installations that enable unrestricted networking for managed Kubernetes
+runners, a workspace administrator can configure an existing stopped runner
+to use unrestricted networking. The new mode takes effect on its next start.
+The sandbox retains its identity and persistent workspace.
+
 ## Delete Sandboxes
 
 Deleting a sandbox stops all processes, releases resources, and purges injected credentials.
