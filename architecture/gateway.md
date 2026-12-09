@@ -253,6 +253,10 @@ The gateway API is organized around platform objects and operational streams:
 | Inference | Set gateway-level model/provider config and resolve sandbox route bundles. |
 | Observability | Push sandbox logs, stream sandbox status and logs to clients. |
 
+The gateway reports a failed Kubernetes sandbox Pod as an error when the
+controller marks it finished with `PodFailed`. A simultaneous waiting-for-ready
+condition does not override the terminal result.
+
 Domain objects use shared metadata: stable server-generated IDs, human-readable
 names, creation timestamps, and labels. Crate-level details live in
 `crates/openshell-core/README.md`.

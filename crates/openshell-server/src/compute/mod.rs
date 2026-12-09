@@ -3999,6 +3999,16 @@ fn derive_phase(status: Option<&DriverSandboxStatus>) -> SandboxPhase {
             return SandboxPhase::Stopped;
         }
 
+        // Agent Sandbox reports a failed Pod separately from the transient
+        // Ready=False condition. The terminal result takes precedence.
+        if status.conditions.iter().any(|condition| {
+            condition.r#type == "Finished"
+                && condition.status.eq_ignore_ascii_case("true")
+                && condition.reason == "PodFailed"
+        }) {
+            return SandboxPhase::Error;
+        }
+
         for condition in &status.conditions {
             if condition.r#type == "Ready" {
                 return if condition.status.eq_ignore_ascii_case("true") {
@@ -8074,6 +8084,52 @@ mod tests {
         assert_eq!(
             SandboxPhase::try_from(stored.phase()).unwrap(),
             SandboxPhase::Deleting
+        );
+    }
+
+    #[tokio::test]
+    async fn kubernetes_pod_failed_watch_update_reports_terminal_sandbox_error() {
+        let runtime = test_runtime(Arc::new(TestDriver::default())).await;
+        let sandbox = sandbox_record("sb-failed-pod", "failed-pod", SandboxPhase::Provisioning);
+        runtime.store.put_message(&sandbox).await.unwrap();
+
+        let mut status = make_driver_status(make_driver_condition(
+            "DependenciesNotReady",
+            "Pod is not ready",
+        ));
+        status.conditions.push(DriverCondition {
+            r#type: "Finished".into(),
+            status: "True".into(),
+            reason: "PodFailed".into(),
+            message: "Sandbox pod has failed".into(),
+            last_transition_time: String::new(),
+        });
+        runtime
+            .apply_watch_event(WatchSandboxesEvent {
+                payload: Some(watch_sandboxes_event::Payload::Sandbox(
+                    WatchSandboxesSandboxEvent {
+                        sandbox: Some(DriverSandbox {
+                            id: sandbox.object_id().into(),
+                            name: sandbox.object_name().into(),
+                            workspace: sandbox.object_workspace().into(),
+                            status: Some(status),
+                            ..DriverSandbox::default()
+                        }),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+
+        let observed = runtime
+            .store
+            .get_message::<Sandbox>(sandbox.object_id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            SandboxPhase::try_from(observed.phase()).unwrap(),
+            SandboxPhase::Error
         );
     }
 
