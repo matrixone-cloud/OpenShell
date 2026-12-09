@@ -4425,7 +4425,9 @@ fn current_sandbox_conditions(obj: &DynamicObject) -> impl Iterator<Item = &serd
     let stopping = sandbox_requests_suspend(obj);
     sandbox_conditions(obj).filter(move |condition| {
         let suspended = condition["type"] == SANDBOX_SUSPENDED_CONDITION;
-        if !suspended && condition["type"] != "Ready" {
+        // A failed Pod can belong to the generation before a restart.
+        let pod_failed = condition["type"] == "Finished" && condition["reason"] == "PodFailed";
+        if !suspended && !pod_failed && condition["type"] != "Ready" {
             return true;
         }
         if (suspended && !stopping)
@@ -5174,6 +5176,35 @@ mod tests {
         assert!(!kubernetes_sandbox_has_stopped_condition(&sandbox));
         sandbox.data["status"]["conditions"][0]["observedGeneration"] = 2.into();
         assert!(kubernetes_sandbox_has_stopped_condition(&sandbox));
+    }
+
+    #[test]
+    fn resumed_sandbox_ignores_previous_pod_failure() {
+        let resource = ApiResource::from_gvk(&GroupVersionKind::gvk(
+            SANDBOX_GROUP,
+            SANDBOX_VERSION_V1BETA1,
+            SANDBOX_KIND,
+        ));
+        let mut sandbox = DynamicObject::new("sandbox", &resource);
+        sandbox.metadata.generation = Some(3);
+        sandbox.data = serde_json::json!({
+            "spec": {"operatingMode": "Running"},
+            "status": {"conditions": [
+                {"type": "Ready", "status": "True", "observedGeneration": 3},
+                {"type": "Finished", "status": "True", "reason": "PodFailed", "observedGeneration": 1}
+            ]}
+        });
+        let conditions = status_from_object(&sandbox).unwrap().conditions;
+        assert!(conditions.iter().any(|c| c.r#type == "Ready"));
+        assert!(!conditions.iter().any(|c| c.reason == "PodFailed"));
+        sandbox.data["status"]["conditions"][1]["observedGeneration"] = 3.into();
+        assert!(
+            status_from_object(&sandbox)
+                .unwrap()
+                .conditions
+                .iter()
+                .any(|c| c.reason == "PodFailed")
+        );
     }
 
     #[test]
