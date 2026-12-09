@@ -365,6 +365,11 @@ assigned `resource_version`, `created_at_ms`, and `updated_at_ms`. This
 eliminates a read-after-write round trip and the race window that would come
 with it.
 
+When Kubernetes cannot confirm a create, the gateway keeps the original
+sandbox record for bootstrap and client readback. Reconciliation uses the
+original sandbox ID to update an existing workload or to prune the record
+once the grace period has elapsed and the driver confirms absence.
+
 **Updates.** The `update_message_cas` helper makes a single CAS attempt: it
 fetches the current object, applies a mutation closure, and writes with a
 `MatchResourceVersion` condition. On conflict the persistence layer returns a
