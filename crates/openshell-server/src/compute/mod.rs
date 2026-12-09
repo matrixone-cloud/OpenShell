@@ -1062,6 +1062,22 @@ impl ComputeRuntime {
                 }
                 Ok(sandbox)
             }
+            Err(status)
+                if self.driver_kind() == Some(ComputeDriverKind::Kubernetes)
+                    && matches!(status.code(), Code::Unavailable | Code::DeadlineExceeded) =>
+            {
+                // The Kubernetes create may already have committed. Keep the
+                // record required for readback and supervisor authentication.
+                // Reconciliation prunes it after the grace period if the
+                // driver confirms no workload exists.
+                warn!(
+                    sandbox_id,
+                    code = ?status.code(),
+                    "Kubernetes sandbox create outcome is unknown; retaining gateway record"
+                );
+                self.sandbox_watch_bus.notify(&sandbox_id);
+                Err(status)
+            }
             Err(status) if status.code() == Code::AlreadyExists => {
                 let _ = self
                     .store
@@ -3983,6 +3999,16 @@ fn derive_phase(status: Option<&DriverSandboxStatus>) -> SandboxPhase {
             return SandboxPhase::Stopped;
         }
 
+        // Agent Sandbox reports a failed Pod separately from the transient
+        // Ready=False condition. The terminal result takes precedence.
+        if status.conditions.iter().any(|condition| {
+            condition.r#type == "Finished"
+                && condition.status.eq_ignore_ascii_case("true")
+                && condition.reason == "PodFailed"
+        }) {
+            return SandboxPhase::Error;
+        }
+
         for condition in &status.conditions {
             if condition.r#type == "Ready" {
                 return if condition.status.eq_ignore_ascii_case("true") {
@@ -4388,6 +4414,7 @@ mod tests {
         listed_sandboxes: Vec<DriverSandbox>,
         current_sandboxes: Vec<DriverSandbox>,
         workspace_rpcs_unimplemented: bool,
+        create_error: Option<Code>,
     }
 
     #[tonic::async_trait]
@@ -4481,6 +4508,9 @@ mod tests {
             &self,
             _request: Request<CreateSandboxRequest>,
         ) -> Result<tonic::Response<CreateSandboxResponse>, Status> {
+            if let Some(code) = self.create_error {
+                return Err(Status::new(code, "test sandbox create failed"));
+            }
             Ok(tonic::Response::new(CreateSandboxResponse {}))
         }
 
@@ -8058,8 +8088,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn kubernetes_pod_failed_watch_update_reports_terminal_sandbox_error() {
+        let runtime = test_runtime(Arc::new(TestDriver::default())).await;
+        let sandbox = sandbox_record("sb-failed-pod", "failed-pod", SandboxPhase::Provisioning);
+        runtime.store.put_message(&sandbox).await.unwrap();
+
+        let mut status = make_driver_status(make_driver_condition(
+            "DependenciesNotReady",
+            "Pod is not ready",
+        ));
+        status.conditions.push(DriverCondition {
+            r#type: "Finished".into(),
+            status: "True".into(),
+            reason: "PodFailed".into(),
+            message: "Sandbox pod has failed".into(),
+            last_transition_time: String::new(),
+        });
+        runtime
+            .apply_watch_event(WatchSandboxesEvent {
+                payload: Some(watch_sandboxes_event::Payload::Sandbox(
+                    WatchSandboxesSandboxEvent {
+                        sandbox: Some(DriverSandbox {
+                            id: sandbox.object_id().into(),
+                            name: sandbox.object_name().into(),
+                            workspace: sandbox.object_workspace().into(),
+                            status: Some(status),
+                            ..DriverSandbox::default()
+                        }),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+
+        let observed = runtime
+            .store
+            .get_message::<Sandbox>(sandbox.object_id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            SandboxPhase::try_from(observed.phase()).unwrap(),
+            SandboxPhase::Error
+        );
+    }
+
+    #[tokio::test]
     async fn reconcile_store_with_backend_applies_driver_snapshot() {
         let runtime = test_runtime(Arc::new(TestDriver {
+            create_error: None,
             workspace_rpcs_unimplemented: false,
             listed_sandboxes: vec![DriverSandbox {
                 id: "sb-1".to_string(),
@@ -8248,6 +8325,7 @@ mod tests {
     #[tokio::test]
     async fn reconcile_store_with_backend_does_not_recreate_missing_record_from_snapshot() {
         let runtime = test_runtime(Arc::new(TestDriver {
+            create_error: None,
             workspace_rpcs_unimplemented: false,
             listed_sandboxes: vec![DriverSandbox {
                 id: "sb-1".to_string(),
@@ -8969,6 +9047,93 @@ mod tests {
                 FakeComputeDriverCall::GetGatewayListenerRequirements,
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn kubernetes_create_with_lost_response_preserves_sandbox_for_reconciliation() {
+        let mut runtime = test_runtime(Arc::new(TestDriver {
+            create_error: Some(Code::Unavailable),
+            listed_sandboxes: vec![DriverSandbox {
+                id: "sb-create-timeout".into(),
+                name: "create-timeout".into(),
+                workspace: "default".into(),
+                status: Some(make_ready_driver_status()),
+                ..DriverSandbox::default()
+            }],
+            ..TestDriver::default()
+        }))
+        .await;
+        runtime.driver_info.name = ComputeDriverKind::Kubernetes.as_str().into();
+        let sandbox = sandbox_record(
+            "sb-create-timeout",
+            "create-timeout",
+            SandboxPhase::Provisioning,
+        );
+
+        let error = runtime.create_sandbox(sandbox, None).await.unwrap_err();
+        assert_eq!(error.code(), Code::Unavailable);
+        let persisted = runtime
+            .store
+            .get_message_by_name::<Sandbox>("default", "create-timeout")
+            .await
+            .unwrap()
+            .expect("create readback must find the original sandbox record");
+        assert_eq!(persisted.object_id(), "sb-create-timeout");
+
+        register_test_supervisor_session(&runtime, persisted.object_id());
+        runtime
+            .reconcile_store_with_backend(Duration::ZERO)
+            .await
+            .unwrap();
+        let reconciled = runtime
+            .store
+            .get_message::<Sandbox>(persisted.object_id())
+            .await
+            .unwrap()
+            .expect("reconciliation must keep the sandbox when Kubernetes has the same ID");
+        assert_eq!(
+            SandboxPhase::try_from(reconciled.phase()).unwrap(),
+            SandboxPhase::Ready
+        );
+    }
+
+    #[tokio::test]
+    async fn kubernetes_create_without_workload_releases_name_after_absence_is_confirmed() {
+        for code in [Code::AlreadyExists, Code::DeadlineExceeded] {
+            let mut runtime = test_runtime(Arc::new(TestDriver {
+                create_error: Some(code),
+                ..TestDriver::default()
+            }))
+            .await;
+            runtime.driver_info.name = ComputeDriverKind::Kubernetes.as_str().into();
+            let sandbox =
+                sandbox_record("sb-no-workload", "no-workload", SandboxPhase::Provisioning);
+
+            let error = runtime.create_sandbox(sandbox, None).await.unwrap_err();
+            assert_eq!(error.code(), code);
+            if code == Code::DeadlineExceeded {
+                assert!(
+                    runtime
+                        .store
+                        .get_message::<Sandbox>("sb-no-workload")
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+                runtime
+                    .reconcile_store_with_backend(Duration::ZERO)
+                    .await
+                    .unwrap();
+            }
+            assert!(
+                runtime
+                    .store
+                    .get_message_by_name::<Sandbox>("default", "no-workload")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     #[tokio::test]

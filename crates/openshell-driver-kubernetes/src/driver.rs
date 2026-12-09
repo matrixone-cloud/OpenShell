@@ -73,11 +73,24 @@ pub enum KubernetesDriverError {
     InvalidArgument(String),
     #[error("{0}")]
     Precondition(String),
+    #[error("sandbox creation outcome is unknown")]
+    CreateOutcomeUnknown,
     #[error("{0}")]
     Message(String),
 }
 
 impl KubernetesDriverError {
+    fn from_create_error(err: KubeError) -> Self {
+        match &err {
+            KubeError::Api(api) if (400..500).contains(&api.code) && api.code != 408 => {
+                Self::from_kube(err)
+            }
+            // The API server may have committed the POST before a transport,
+            // timeout, or server error prevented confirmation.
+            _ => Self::CreateOutcomeUnknown,
+        }
+    }
+
     fn from_kube(err: KubeError) -> Self {
         match err {
             KubeError::Api(api) if api.code == 409 => Self::AlreadyExists,
@@ -93,6 +106,7 @@ impl From<KubernetesDriverError> for openshell_core::ComputeDriverError {
             KubernetesDriverError::NotFound => Self::NotFound,
             KubernetesDriverError::InvalidArgument(m) => Self::InvalidArgument(m),
             KubernetesDriverError::Precondition(m) => Self::Precondition(m),
+            KubernetesDriverError::CreateOutcomeUnknown => Self::CreateOutcomeUnknown,
             KubernetesDriverError::Message(m) => Self::Message(m),
         }
     }
@@ -1510,7 +1524,7 @@ impl KubernetesComputeDriver {
                     error = %err,
                     "Failed to create sandbox in Kubernetes"
                 );
-                Err(KubernetesDriverError::from_kube(err))
+                Err(KubernetesDriverError::from_create_error(err))
             }
             Err(_elapsed) => {
                 warn!(
@@ -1519,10 +1533,7 @@ impl KubernetesComputeDriver {
                     timeout_secs = KUBE_API_TIMEOUT.as_secs(),
                     "Timed out creating sandbox in Kubernetes"
                 );
-                Err(KubernetesDriverError::Message(format!(
-                    "timed out after {}s waiting for Kubernetes API",
-                    KUBE_API_TIMEOUT.as_secs()
-                )))
+                Err(KubernetesDriverError::CreateOutcomeUnknown)
             }
         }
     }
@@ -4414,7 +4425,9 @@ fn current_sandbox_conditions(obj: &DynamicObject) -> impl Iterator<Item = &serd
     let stopping = sandbox_requests_suspend(obj);
     sandbox_conditions(obj).filter(move |condition| {
         let suspended = condition["type"] == SANDBOX_SUSPENDED_CONDITION;
-        if !suspended && condition["type"] != "Ready" {
+        // A failed Pod can belong to the generation before a restart.
+        let pod_failed = condition["type"] == "Finished" && condition["reason"] == "PodFailed";
+        if !suspended && !pod_failed && condition["type"] != "Ready" {
             return true;
         }
         if (suspended && !stopping)
@@ -4953,6 +4966,23 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_create_distinguishes_unconfirmed_posts_from_api_rejections() {
+        for http_code in [408, 500, 504] {
+            let error = KubernetesDriverError::from_create_error(kube_api_error(http_code, "test"));
+            let status = tonic::Status::from(openshell_core::ComputeDriverError::from(error));
+            assert_eq!(status.code(), tonic::Code::Unavailable);
+        }
+        for (http_code, expected) in [
+            (409, tonic::Code::AlreadyExists),
+            (422, tonic::Code::Internal),
+        ] {
+            let error = KubernetesDriverError::from_create_error(kube_api_error(http_code, "test"));
+            let status = tonic::Status::from(openshell_core::ComputeDriverError::from(error));
+            assert_eq!(status.code(), expected);
+        }
+    }
+
+    #[test]
     fn managed_runner_startup_command_is_preserved_as_argv() {
         let spec = SandboxSpec {
             command: vec![
@@ -5146,6 +5176,35 @@ mod tests {
         assert!(!kubernetes_sandbox_has_stopped_condition(&sandbox));
         sandbox.data["status"]["conditions"][0]["observedGeneration"] = 2.into();
         assert!(kubernetes_sandbox_has_stopped_condition(&sandbox));
+    }
+
+    #[test]
+    fn resumed_sandbox_ignores_previous_pod_failure() {
+        let resource = ApiResource::from_gvk(&GroupVersionKind::gvk(
+            SANDBOX_GROUP,
+            SANDBOX_VERSION_V1BETA1,
+            SANDBOX_KIND,
+        ));
+        let mut sandbox = DynamicObject::new("sandbox", &resource);
+        sandbox.metadata.generation = Some(3);
+        sandbox.data = serde_json::json!({
+            "spec": {"operatingMode": "Running"},
+            "status": {"conditions": [
+                {"type": "Ready", "status": "True", "observedGeneration": 3},
+                {"type": "Finished", "status": "True", "reason": "PodFailed", "observedGeneration": 1}
+            ]}
+        });
+        let conditions = status_from_object(&sandbox).unwrap().conditions;
+        assert!(conditions.iter().any(|c| c.r#type == "Ready"));
+        assert!(!conditions.iter().any(|c| c.reason == "PodFailed"));
+        sandbox.data["status"]["conditions"][1]["observedGeneration"] = 3.into();
+        assert!(
+            status_from_object(&sandbox)
+                .unwrap()
+                .conditions
+                .iter()
+                .any(|c| c.reason == "PodFailed")
+        );
     }
 
     #[test]
