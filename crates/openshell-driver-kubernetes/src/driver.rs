@@ -1634,7 +1634,38 @@ impl KubernetesComputeDriver {
             .ok_or_else(field_missing)?;
         let name = object.metadata.name.as_deref().ok_or_else(field_missing)?;
         let uid = object.metadata.uid.as_deref().ok_or_else(field_missing)?;
-        let secret_name = format!("moi-runner-{uid}");
+        // A CR patch is the commit point. Its current pod template must keep
+        // referring to the previous credential if the patch conflicts.
+        let legacy_name = format!("moi-runner-{uid}");
+        let versioned_name = format!("{legacy_name}-{generation}");
+        let secret_name = if startup_credential_generation(&object.metadata)? == generation {
+            // A retry can refer to a credential written by an older driver.
+            let env = object.data["spec"]["podTemplate"]["spec"]["containers"][0]["env"]
+                .as_array()
+                .ok_or_else(field_missing)?;
+            let references = |secret: &str| {
+                openshell_core::sandbox_env::MOI_RUNNER_CREDENTIAL_NAMES
+                    .iter()
+                    .all(|name| {
+                        env.iter().any(|e| {
+                            e["name"] == *name
+                                && e["valueFrom"]["secretKeyRef"]["name"] == secret
+                                && e["valueFrom"]["secretKeyRef"]["key"] == "token"
+                        })
+                    })
+            };
+            if references(&legacy_name) {
+                legacy_name
+            } else if references(&versioned_name) {
+                versioned_name
+            } else {
+                return Err(KubernetesDriverError::Precondition(
+                    "unexpected startup credential reference".to_string(),
+                ));
+            }
+        } else {
+            versioned_name
+        };
         let patch =
             startup_credential_patch(&object, &lookup.resource.version, &secret_name, generation)?;
         let secrets: Api<Secret> = Api::namespaced(self.client.clone(), namespace);
@@ -1647,11 +1678,7 @@ impl KubernetesComputeDriver {
         };
 
         tokio::time::timeout(KUBE_API_TIMEOUT, async {
-            let current = secrets
-                .get_opt(&secret_name)
-                .await
-                .map_err(|_| startup_credential_io_error())?;
-            let mut secret = Secret {
+            let secret = Secret {
                 metadata: ObjectMeta {
                     name: Some(secret_name.clone()),
                     owner_references: Some(vec![owner]),
@@ -1661,51 +1688,36 @@ impl KubernetesComputeDriver {
                     )])),
                     ..Default::default()
                 },
+                immutable: Some(true),
                 data: Some(BTreeMap::from([(
                     "token".to_string(),
                     k8s_openapi::ByteString(token.into_bytes()),
                 )])),
                 ..Default::default()
             };
-            if let Some(current) = current {
-                if !current
-                    .metadata
-                    .owner_references
-                    .as_ref()
-                    .is_some_and(|refs| refs.len() == 1 && refs[0].uid == uid)
-                {
-                    return Err(KubernetesDriverError::Precondition(
-                        "startup credential has an unexpected owner".to_string(),
-                    ));
-                }
-                let old_generation = startup_credential_generation(&current.metadata)?;
-                if old_generation > generation {
-                    return Err(KubernetesDriverError::Precondition(
-                        "startup credential generation is stale".to_string(),
-                    ));
-                }
-                if old_generation == generation && current.data != secret.data {
-                    return Err(KubernetesDriverError::Precondition(
-                        "startup credential differs for the same generation".to_string(),
-                    ));
-                }
-                if old_generation < generation {
-                    secret.metadata.resource_version = Some(
-                        current
-                            .metadata
-                            .resource_version
-                            .ok_or_else(field_missing)?,
-                    );
-                    secrets
-                        .replace(&secret_name, &PostParams::default(), &secret)
+            // Create-only makes concurrent preparations of the same generation
+            // idempotent without changing a credential that a pod can already use.
+            match secrets.create(&PostParams::default(), &secret).await {
+                Ok(_) => {}
+                Err(kube::Error::Api(response)) if response.code == 409 => {
+                    let current = secrets
+                        .get(&secret_name)
                         .await
                         .map_err(|_| startup_credential_io_error())?;
+                    if !current
+                        .metadata
+                        .owner_references
+                        .as_ref()
+                        .is_some_and(|refs| refs.len() == 1 && refs[0].uid == uid)
+                        || startup_credential_generation(&current.metadata)? != generation
+                        || current.data != secret.data
+                    {
+                        return Err(KubernetesDriverError::Precondition(
+                            "stored startup credential does not match this preparation".to_string(),
+                        ));
+                    }
                 }
-            } else {
-                secrets
-                    .create(&PostParams::default(), &secret)
-                    .await
-                    .map_err(|_| startup_credential_io_error())?;
+                Err(_) => return Err(startup_credential_io_error()),
             }
 
             if let Some(patch) = patch {
@@ -3545,12 +3557,10 @@ fn apply_workspace_persistence(
         let copy_cmd = format!(
             "if [ ! -f {WORKSPACE_INIT_MOUNT_PATH}/{WORKSPACE_SENTINEL} ]; then \
                if [ -d {WORKSPACE_MOUNT_PATH} ]; then \
-                 tmp=$(mktemp) && rm -f \"$tmp\" && \
-                   (cd {WORKSPACE_MOUNT_PATH} && find . -mindepth 1 -maxdepth 1 -exec tar --owner={sandbox_uid} --group={sandbox_gid} --numeric-owner -cf \"$tmp\" {{}} +) && \
-                   if [ -f \"$tmp\" ]; then \
-                     tar -C {WORKSPACE_INIT_MOUNT_PATH} --numeric-owner --no-same-permissions --touch -xf \"$tmp\" && \
-                     rm -f \"$tmp\"; \
-                   fi; \
+                 tmp=$(mktemp -d) && trap 'rm -rf \"$tmp\"' 0 && \
+                   (cd {WORKSPACE_MOUNT_PATH} && find . -mindepth 1 -maxdepth 1 -print0 > \"$tmp/entries\" && \
+                     tar --owner={sandbox_uid} --group={sandbox_gid} --numeric-owner -cf \"$tmp/archive\" --null -T \"$tmp/entries\") && \
+                   tar -C {WORKSPACE_INIT_MOUNT_PATH} --numeric-owner --no-same-permissions --touch -xf \"$tmp/archive\"; \
                fi && \
                touch {WORKSPACE_INIT_MOUNT_PATH}/{WORKSPACE_SENTINEL}; \
              fi"
@@ -5601,6 +5611,118 @@ mod tests {
             config: KubernetesComputeConfig::default(),
             operator_allowlist: None,
         }
+    }
+
+    #[tokio::test]
+    async fn failed_credential_patch_preserves_active_token_and_retry_commits_once() {
+        use serde_json::{Value, json};
+        let legacy = "moi-runner-sandbox-uid";
+        let mut runner = disk_test_sandbox();
+        runner["metadata"]["resourceVersion"] = json!("1");
+        runner["metadata"]["annotations"] = json!({(START_CREDENTIAL_GENERATION): "1"});
+        runner["spec"]["operatingMode"] = json!("Suspended");
+        let mut env = vec![json!({"name": "ASTRA_EDGE_ID", "value": "runner"})];
+        for name in openshell_core::sandbox_env::MOI_RUNNER_CREDENTIAL_NAMES {
+            env.push(
+                json!({"name":name,"valueFrom":{"secretKeyRef":{"name":legacy,"key":"token"}}}),
+            );
+        }
+        runner["spec"]["podTemplate"]["spec"]["containers"] = json!([{"name":"runner","env":env}]);
+        let original = json!({"metadata":{"name":legacy,"ownerReferences":[{
+            "kind":"Sandbox","apiVersion":"agents.x-k8s.io/v1beta1","name":"runner","uid":"sandbox-uid"
+        }],"annotations":{(START_CREDENTIAL_GENERATION):"1"}},"data":{"token":"b2xk"}});
+        let secrets = BTreeMap::from([(legacy.to_string(), original.clone())]);
+        let state = Arc::new(std::sync::Mutex::new((runner, secrets, true)));
+        let service = tower::service_fn({
+            let state = state.clone();
+            move |request: http::Request<kube::client::Body>| {
+                let state = state.clone();
+                async move {
+                    let (parts, body) = request.into_parts();
+                    let body = body.collect_bytes().await.unwrap();
+                    let input: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let mut state = state.lock().unwrap();
+                    let (runner, secrets, fail_patch) = &mut *state;
+                    let conflict = || {
+                        (
+                            409,
+                            json!({"status":"Failure","message":"conflict","reason":"Conflict","code":409}),
+                        )
+                    };
+                    let (code, body) = match (
+                        parts.method.as_str(),
+                        parts.uri.path().rsplit('/').next().unwrap(),
+                    ) {
+                        ("GET", "sandboxes") => (200, json!({"metadata":{},"items":[runner]})),
+                        ("POST", "secrets") => {
+                            let key = input["metadata"]["name"].as_str().unwrap();
+                            if secrets.contains_key(key) {
+                                conflict()
+                            } else {
+                                secrets.insert(key.to_string(), input.clone());
+                                (201, input)
+                            }
+                        }
+                        ("GET", key) if secrets.contains_key(key) => (200, secrets[key].clone()),
+                        ("PATCH", "runner") if std::mem::take(fail_patch) => conflict(),
+                        ("PATCH", "runner") => {
+                            runner["spec"]["podTemplate"] = input["spec"]["podTemplate"].clone();
+                            runner["metadata"]["annotations"] =
+                                input["metadata"]["annotations"].clone();
+                            (200, runner.clone())
+                        }
+                        _ => panic!("unexpected mock request"),
+                    };
+                    Ok::<_, std::io::Error>(
+                        http::Response::builder()
+                            .status(code)
+                            .body(kube::client::Body::from(body.to_string().into_bytes()))
+                            .unwrap(),
+                    )
+                }
+            }
+        });
+        let driver = disk_test_driver(Client::new(service, "default"));
+        driver
+            .prepare_sandbox_start("runner-id", 1, "old".into())
+            .await
+            .unwrap();
+        assert!(
+            driver
+                .prepare_sandbox_start("runner-id", 2, "new".into())
+                .await
+                .is_err()
+        );
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(
+                state.0["metadata"]["annotations"][START_CREDENTIAL_GENERATION],
+                "1"
+            );
+            assert_eq!(state.1[legacy], original);
+        }
+        for _ in 0..2 {
+            driver
+                .prepare_sandbox_start("runner-id", 2, "new".into())
+                .await
+                .unwrap();
+        }
+        assert!(
+            driver
+                .prepare_sandbox_start("runner-id", 2, "different".into())
+                .await
+                .is_err()
+        );
+        assert!(
+            driver
+                .prepare_sandbox_start("runner-id", 1, "old".into())
+                .await
+                .is_err()
+        );
+        let state = state.lock().unwrap();
+        let name = state.0["spec"]["podTemplate"]["spec"]["containers"][0]["env"][1]["valueFrom"]["secretKeyRef"]["name"].as_str().unwrap();
+        assert_ne!(name, legacy);
+        assert_eq!(state.1[name]["data"]["token"], "bmV3");
     }
 
     #[tokio::test]
@@ -7961,6 +8083,54 @@ mod tests {
             init_image, "my-custom-image:v2",
             "init container must use the same image as the agent container"
         );
+    }
+
+    // GNU find splits -exec ... {} + at its argument budget. Use empty files
+    // with long names to cross that boundary without a large data fixture.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_init_copies_every_batch_before_marking_the_volume() {
+        use std::fs;
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let volume = root.path().join("volume");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&volume).unwrap();
+        let owner = fs::metadata(&source).unwrap();
+        let mut template =
+            serde_json::json!({"spec":{"containers":[{"name":"agent","image":"test"}]}});
+        apply_workspace_persistence(&mut template, "test", "Always", owner.uid(), owner.gid());
+        let script = template["spec"]["initContainers"][0]["command"][2]
+            .as_str()
+            .unwrap()
+            .replace(WORKSPACE_INIT_MOUNT_PATH, "./volume")
+            .replace(WORKSPACE_MOUNT_PATH, "./source");
+        let run = || {
+            std::process::Command::new("sh")
+                .args(["-c", &script])
+                .current_dir(root.path())
+                .status()
+                .unwrap()
+                .success()
+        };
+        let suffix = "x".repeat(230);
+        for i in 0..600 {
+            fs::write(source.join(format!("{i}-{suffix}")), []).unwrap();
+        }
+        fs::create_dir(source.join(".hidden")).unwrap();
+        fs::write(source.join(".hidden/-line\nbreak"), "seed").unwrap();
+        assert!(run());
+        for entry in fs::read_dir(&source).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(volume.join(&name).exists(), "missing {name:?}");
+        }
+        let nested = volume.join(".hidden/-line\nbreak");
+        assert_eq!(fs::read_to_string(&nested).unwrap(), "seed");
+        assert!(volume.join(WORKSPACE_SENTINEL).exists());
+        fs::write(&nested, "user data").unwrap();
+        assert!(run());
+        assert_eq!(fs::read_to_string(&nested).unwrap(), "user data");
     }
 
     #[test]
