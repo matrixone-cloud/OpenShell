@@ -8088,6 +8088,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_workspace_keeps_its_error_until_the_driver_observes_recovery() {
+        let runtime = test_runtime(Arc::new(TestDriver::default())).await;
+        let sandbox = sandbox_record("runner-id", "runner", SandboxPhase::Starting);
+        runtime.store.put_message(&sandbox).await.unwrap();
+
+        let mut snapshot = ready_driver_sandbox("runner-id", "runner");
+        for (status, expected_phase, expected_reason) in [
+            (
+                Some(make_driver_status(make_driver_condition(
+                    "WorkspaceVolumeNotFound",
+                    "Disk not found",
+                ))),
+                SandboxPhase::Error,
+                "WorkspaceVolumeNotFound",
+            ),
+            (None, SandboxPhase::Error, "WorkspaceVolumeNotFound"),
+            (
+                Some(make_driver_status(make_driver_condition(
+                    "DependenciesNotReady",
+                    "Replacement Pod is starting",
+                ))),
+                SandboxPhase::Provisioning,
+                "DependenciesNotReady",
+            ),
+        ] {
+            snapshot.status = status;
+            runtime
+                .apply_watch_event(sandbox_watch_event(snapshot.clone()))
+                .await
+                .unwrap();
+            let stored = runtime
+                .store
+                .get_message::<Sandbox>("runner-id")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.phase(), expected_phase as i32);
+            assert_eq!(ready_condition(&stored).unwrap().reason, expected_reason);
+        }
+
+        register_test_supervisor_session(&runtime, "runner-id");
+        runtime
+            .apply_watch_event(sandbox_watch_event(ready_driver_sandbox(
+                "runner-id",
+                "runner",
+            )))
+            .await
+            .unwrap();
+        let stored = runtime
+            .store
+            .get_message::<Sandbox>("runner-id")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.phase(), SandboxPhase::Ready as i32);
+    }
+
+    #[tokio::test]
     async fn kubernetes_pod_failed_watch_update_reports_terminal_sandbox_error() {
         let runtime = test_runtime(Arc::new(TestDriver::default())).await;
         let sandbox = sandbox_record("sb-failed-pod", "failed-pod", SandboxPhase::Provisioning);
