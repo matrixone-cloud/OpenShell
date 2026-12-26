@@ -10,7 +10,7 @@ use openshell_core::policy::{LandlockCompatibility, SandboxPolicy};
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -177,33 +177,68 @@ impl PersonalHomes {
 
 fn register_personal_user(uid: u32, home: &Path, passwd: &Path) -> anyhow::Result<String> {
     let name = format!("openshell-terminal-{uid}");
-    let record = format!("{name}:*:{uid}:{uid}::{}:/bin/bash", home.display());
-    let info = fs::symlink_metadata(passwd)?;
+    let user_record = format!("{name}:*:{uid}:{uid}::{}:/bin/bash", home.display());
+    let group_record = format!("{name}:*:{uid}:");
+    // Both files use name:password:numeric-id. Check both before writing
+    // either. A reconnect can repair a missing entry after a partial write
+    // or an upgrade from a passwd-only supervisor.
+    let group = passwd.with_file_name("group");
+    let user = pending_account_entry(passwd, &name, uid, &user_record)?;
+    let group = pending_account_entry(&group, &name, uid, &group_record)?;
+    for (mut file, entry) in [group, user].into_iter().flatten() {
+        file.write_all(entry.as_bytes())?;
+    }
+    Ok(name)
+}
+
+fn pending_account_entry(
+    path: &Path,
+    name: &str,
+    uid: u32,
+    record: &str,
+) -> anyhow::Result<Option<(fs::File, String)>> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let info = file.metadata()?;
     ensure!(
         info.is_file() && info.uid() == 0 && info.mode() & 0o022 == 0,
-        "invalid sandbox passwd file"
+        "invalid sandbox account file"
     );
-    let content = fs::read_to_string(passwd)?;
+    let mut content = String::new();
+    file.read_to_string(&mut content)?;
+    let mut present = false;
     for line in content.lines() {
         let mut fields = line.split(':');
         let existing_name = fields.next();
         let existing_uid = fields.nth(1).and_then(|value| value.parse::<u32>().ok());
-        if existing_name == Some(&name) || existing_uid == Some(uid) {
+        if existing_name == Some(name) || existing_uid == Some(uid) {
             ensure!(
                 line == record,
-                "terminal user conflicts with an image account"
+                "terminal identity conflicts with an image account"
             );
-            return Ok(name);
+            present = true;
         }
     }
-    let mut file = OpenOptions::new().append(true).open(passwd)?;
+    if present {
+        return Ok(None);
+    }
+    let target = OpenOptions::new()
+        .append(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let destination = target.metadata()?;
+    ensure!(
+        (destination.dev(), destination.ino()) == (info.dev(), info.ino()),
+        "sandbox account file changed during registration"
+    );
     let separator = if content.is_empty() || content.ends_with('\n') {
         ""
     } else {
         "\n"
     };
-    file.write_all(format!("{separator}{record}\n").as_bytes())?;
-    Ok(name)
+    Ok(Some((target, format!("{separator}{record}\n"))))
 }
 
 pub struct IsolatedTerminal {
@@ -384,10 +419,17 @@ mod tests {
             .unwrap();
         let passwd = fixture.path().join("passwd");
         fs::write(&passwd, "sandbox:*:1000:1000::/sandbox:/bin/bash\n").unwrap();
+        let group = fixture.path().join("group");
+        fs::write(&group, "sandbox:x:1000:").unwrap();
         let owner_key = [1; openshell_core::ISOLATED_TERMINAL_HOME_KEY_BYTES];
         let other_key = [2; openshell_core::ISOLATED_TERMINAL_HOME_KEY_BYTES];
         let mut homes = PersonalHomes::open(&root, &passwd).unwrap();
         let (uid, home, name) = homes.resolve(&owner_key).unwrap();
+        let group_entry = format!("{name}:*:{uid}:");
+        assert_eq!(
+            fs::read_to_string(&group).unwrap(),
+            format!("sandbox:x:1000:\n{group_entry}\n")
+        );
         let (other_uid, _, _) = homes.resolve(&other_key).unwrap();
         // The replacement supervisor can accept a legacy session before it
         // obtains the PVC lock and discovers the previous users.
@@ -402,7 +444,29 @@ mod tests {
         drop(homes);
         fs::write(&passwd, "sandbox:*:1000:1000::/sandbox:/bin/bash\n").unwrap();
         let mut homes = PersonalHomes::open(&root, &passwd).unwrap();
-        assert_eq!(homes.resolve(&owner_key).unwrap(), (uid, home, name));
+        let groups = fs::read_to_string(&group).unwrap();
+        assert_eq!(
+            homes.resolve(&owner_key).unwrap(),
+            (uid, home, name.clone())
+        );
+        assert_eq!(fs::read_to_string(&group).unwrap(), groups);
+        // An existing passwd entry may predate group registration.
+        fs::write(&group, "").unwrap();
+        homes.resolve(&owner_key).unwrap();
+        assert_eq!(
+            fs::read_to_string(&group).unwrap(),
+            format!("{group_entry}\n")
+        );
+        for conflict in [
+            format!("existing:x:{uid}:"),
+            format!("{name}:x:42:"),
+            format!("{group_entry}sandbox"),
+        ] {
+            fs::write(&group, &conflict).unwrap();
+            assert!(homes.resolve(&owner_key).is_err());
+            assert_eq!(fs::read_to_string(&group).unwrap(), conflict);
+        }
+        fs::write(&group, groups).unwrap();
         let read = |uid| {
             Command::new("cat")
                 .arg(&config)
