@@ -60,6 +60,13 @@ network and filesystem policy and requires Landlock enforcement. Existing
 workspace files remain subject to the sandbox policy and Unix permissions.
 Combined mode uses a root-only Unix socket. Operators can opt the default
 Runner image into isolated terminals in binary-aware sidecar mode.
+Only an authenticated gateway client opening an isolated terminal with a home
+selector can opt into rolling deadlines with `x-openshell-terminal-lease: v1`.
+It sends a zero-length stdin frame after reauthorizing its user. This control
+frame never reaches the PTY. Each renewal grants at most the original interval
+(1–1800 seconds). Ordinary input, resize, output, and SSH keepalives do not
+renew it. Without opt-in the original absolute timeout still applies.
+
 The driver requires the managed Runner label and the exact operator-selected
 image at creation. Release tags must be immutable and platform-owned.
 Stop and start preserve the template. The `IsolatedTerminalConfigured`
