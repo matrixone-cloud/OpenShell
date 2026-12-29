@@ -1690,6 +1690,20 @@ impl std::fmt::Debug for InteractiveCommand {
 }
 
 impl InteractiveCommand {
+    fn renewable(
+        &self,
+        version: Option<&tonic::metadata::MetadataValue<tonic::metadata::Ascii>>,
+        has_home: bool,
+    ) -> Result<bool, Status> {
+        let Some(version) = version else {
+            return Ok(false);
+        };
+        if version == "v1" && has_home && matches!(self, Self::IsolatedTerminal { .. }) {
+            return Ok(true);
+        }
+        Err(Status::invalid_argument("unsupported terminal lease"))
+    }
+
     fn requests_pty(&self) -> bool {
         match self {
             Self::Exec { tty, .. } => *tty,
@@ -1782,6 +1796,10 @@ pub(super) async fn handle_exec_sandbox_interactive(
     use openshell_core::ObjectId;
 
     let principal = super::extract_principal(&request)?;
+    let renewal = request
+        .metadata()
+        .get("x-openshell-terminal-lease")
+        .cloned();
     let home_key = request.metadata().get("x-openshell-terminal-home").cloned();
     let mut input_stream = request.into_inner();
 
@@ -1791,6 +1809,9 @@ pub(super) async fn handle_exec_sandbox_interactive(
         .map_err(|e| Status::internal(format!("failed to read first message: {e}")))?;
 
     let req = validate_interactive_exec_start(first_msg)?;
+    let renewable = req
+        .command
+        .renewable(renewal.as_ref(), home_key.is_some())?;
 
     let sandbox = fetch_and_authorize_sandbox(state, &principal, &req.sandbox_id).await?;
 
@@ -1848,6 +1869,7 @@ pub(super) async fn handle_exec_sandbox_interactive(
             relay_stream,
             &command,
             input_stream,
+            renewable,
             timeout_seconds,
             cols,
             rows,
@@ -2235,6 +2257,7 @@ async fn stream_interactive_exec_over_relay(
     relay_stream: tokio::io::DuplexStream,
     command: &InteractiveCommand,
     input_stream: tonic::Streaming<ExecSandboxInput>,
+    renewable: bool,
     timeout_seconds: u32,
     cols: u32,
     rows: u32,
@@ -2246,6 +2269,7 @@ async fn stream_interactive_exec_over_relay(
         "ExecSandboxInteractive (relay): command started"
     );
 
+    let (renew, renewals) = tokio::sync::watch::channel(tokio::time::Instant::now());
     let exec = run_interactive_exec_with_russh(
         relay_stream,
         command,
@@ -2253,12 +2277,14 @@ async fn stream_interactive_exec_over_relay(
         cols,
         rows,
         tx.clone(),
+        renewable.then_some(renew),
     );
 
     let exec_result = if timeout_seconds == 0 {
         exec.await
-    } else if let Ok(r) = tokio::time::timeout(
+    } else if let Some(r) = interactive_deadline(
         std::time::Duration::from_secs(u64::from(timeout_seconds)),
+        renewals,
         exec,
     )
     .await
@@ -2288,6 +2314,39 @@ async fn stream_interactive_exec_over_relay(
     Ok(())
 }
 
+// A lease update is timestamped when read, never when the scheduler wakes.
+// Closing the input stream leaves the current deadline in force.
+async fn interactive_deadline<F: Future>(
+    ttl: std::time::Duration,
+    mut renewals: tokio::sync::watch::Receiver<tokio::time::Instant>,
+    exec: F,
+) -> Option<F::Output> {
+    let mut deadline = *renewals.borrow_and_update() + ttl;
+    let mut listening = true;
+    tokio::pin!(exec);
+    loop {
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(deadline) => return None,
+            result = &mut exec => return Some(result),
+            changed = renewals.changed(), if listening => {
+                if changed.is_err() {
+                    listening = false;
+                } else {
+                    // The timer may wake after the actual deadline. A late
+                    // heartbeat must never revive an expired terminal.
+                    let received_at = *renewals.borrow_and_update();
+                    if received_at >= deadline {
+                        return None;
+                    }
+                    deadline = received_at + ttl;
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_interactive_exec_with_russh(
     relay_stream: tokio::io::DuplexStream,
     command: &InteractiveCommand,
@@ -2295,6 +2354,7 @@ async fn run_interactive_exec_with_russh(
     cols: u32,
     rows: u32,
     tx: mpsc::Sender<Result<ExecSandboxEvent, Status>>,
+    renewal: Option<tokio::sync::watch::Sender<tokio::time::Instant>>,
 ) -> Result<i32, Status> {
     use openshell_core::proto::exec_sandbox_input::Payload;
     use russh::ChannelMsg;
@@ -2347,6 +2407,12 @@ async fn run_interactive_exec_with_russh(
         while let Ok(Some(msg)) = input_stream.message().await {
             match msg.payload {
                 Some(Payload::Stdin(data)) => {
+                    // In lease v1 only, an empty frame is an authenticated
+                    // gateway-client heartbeat. No PTY bytes can produce one.
+                    if let (Some(sender), true) = (&renewal, data.is_empty()) {
+                        sender.send_replace(tokio::time::Instant::now());
+                        continue;
+                    }
                     if write_half.data(std::io::Cursor::new(data)).await.is_err() {
                         break;
                     }
@@ -3428,6 +3494,88 @@ mod tests {
         );
         assert_eq!(req.cols, 120);
         assert_eq!(req.rows, 40);
+    }
+
+    #[test]
+    fn isolated_terminal_lease_needs_opt_in_and_home() {
+        let isolated = InteractiveCommand::IsolatedTerminal {
+            startup_data: Vec::new(),
+        };
+        let exec = InteractiveCommand::Exec {
+            command: "true".into(),
+            tty: true,
+        };
+        let v1 = "v1".parse().unwrap();
+        assert!(!isolated.renewable(None, true).unwrap());
+        assert!(isolated.renewable(Some(&v1), true).unwrap());
+        for result in [
+            isolated.renewable(Some(&v1), false),
+            exec.renewable(Some(&v1), true),
+            isolated.renewable(Some(&"v2".parse().unwrap()), true),
+        ] {
+            assert_eq!(result.unwrap_err().code(), tonic::Code::InvalidArgument);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn isolated_terminal_renewal_extends_only_the_live_stream() {
+        use tokio::time::{Duration, Instant, advance};
+        let ttl = Duration::from_secs(1800);
+        let (tx, rx) = tokio::sync::watch::channel(Instant::now());
+        let task = tokio::spawn(interactive_deadline(ttl, rx, std::future::pending::<()>()));
+        tokio::task::yield_now().await;
+        advance(Duration::from_secs(1200)).await;
+        tx.send_replace(Instant::now());
+        tokio::task::yield_now().await;
+        advance(Duration::from_secs(601)).await;
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        drop(tx);
+        let start = Instant::now();
+        assert_eq!(task.await.unwrap(), None);
+        assert_eq!(start.elapsed(), Duration::from_secs(1199));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn isolated_terminal_renews_only_before_expiry() {
+        use tokio::time::{Duration, Instant, advance, sleep};
+        let ttl = Duration::from_secs(1800);
+        let delta = Duration::from_micros(100);
+        let before = ttl.checked_sub(delta).unwrap();
+        for (arrival, expected) in [(before, Some(7)), (ttl, None), (ttl + delta, None)] {
+            // Put the deadline between timer ticks. A frame can be read at
+            // or after expiry before the timer wakes the relay.
+            advance(delta).await;
+            let (tx, rx) = tokio::sync::watch::channel(Instant::now());
+            let exec = async move {
+                advance(arrival).await;
+                tx.send_replace(Instant::now());
+                // Only an accepted renewal lets the command finish past the original deadline.
+                sleep(Duration::from_secs(1)).await;
+                7
+            };
+            assert_eq!(
+                interactive_deadline(ttl, rx, exec).await,
+                expected,
+                "{arrival:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn isolated_terminal_legacy_deadline_and_normal_exit() {
+        let start = tokio::time::Instant::now();
+        let ttl = std::time::Duration::from_secs(60);
+        let (_, rx) = tokio::sync::watch::channel(start);
+        assert_eq!(
+            interactive_deadline(ttl, rx.clone(), async { 7 }).await,
+            Some(7)
+        );
+        assert_eq!(
+            interactive_deadline(ttl, rx, std::future::pending::<()>()).await,
+            None
+        );
+        assert_eq!(start.elapsed(), ttl);
     }
 
     #[test]
