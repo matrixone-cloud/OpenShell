@@ -2333,7 +2333,13 @@ async fn interactive_deadline<F: Future>(
                 if changed.is_err() {
                     listening = false;
                 } else {
-                    deadline = *renewals.borrow_and_update() + ttl;
+                    // The timer may wake after the actual deadline. A late
+                    // heartbeat must never revive an expired terminal.
+                    let received_at = *renewals.borrow_and_update();
+                    if received_at >= deadline {
+                        return None;
+                    }
+                    deadline = received_at + ttl;
                 }
             }
         }
@@ -3528,6 +3534,32 @@ mod tests {
         let start = Instant::now();
         assert_eq!(task.await.unwrap(), None);
         assert_eq!(start.elapsed(), Duration::from_secs(1199));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn isolated_terminal_renews_only_before_expiry() {
+        use tokio::time::{Duration, Instant, advance, sleep};
+        let ttl = Duration::from_secs(1800);
+        let delta = Duration::from_micros(100);
+        let before = ttl.checked_sub(delta).unwrap();
+        for (arrival, expected) in [(before, Some(7)), (ttl, None), (ttl + delta, None)] {
+            // Put the deadline between timer ticks. A frame can be read at
+            // or after expiry before the timer wakes the relay.
+            advance(delta).await;
+            let (tx, rx) = tokio::sync::watch::channel(Instant::now());
+            let exec = async move {
+                advance(arrival).await;
+                tx.send_replace(Instant::now());
+                // Only an accepted renewal lets the command finish past the original deadline.
+                sleep(Duration::from_secs(1)).await;
+                7
+            };
+            assert_eq!(
+                interactive_deadline(ttl, rx, exec).await,
+                expected,
+                "{arrival:?}"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
